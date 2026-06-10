@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PCAP Integrity Analyzer</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+    <script defer src="{{ url_for('static', filename='charts.js') }}"></script>
+</head>
+<body>
+    <main class="page">
+        <section class="hero">
+            <p class="eyebrow">PCAP Integrity Analyzer</p>
+            <h1>Upload capture và tìm dấu hiệu packet corruption</h1>
+            <p class="lede">
+                App này tập trung vào các vấn đề thực dụng cho video over UDP/RTP:
+                checksum lỗi, destination IP hoặc port bất thường, RTP gap/loss, suspicious sequence jumps và SSRC variants.
+            </p>
+        </section>
+
+        <section class="card">
+            <form action="{{ url_for('analyze') }}" method="post" enctype="multipart/form-data" class="upload-form">
+                <label for="pcap_file">Chọn file `.pcap` / `.pcapng` / `.cap`</label>
+                <input id="pcap_file" name="pcap_file" type="file" accept=".pcap,.pcapng,.cap" required>
+                <button type="submit">Phân tích</button>
+            </form>
+
+            {% with messages = get_flashed_messages() %}
+                {% if messages %}
+                    <div class="flash-list">
+                        {% for message in messages %}
+                            <div class="flash">{{ message }}</div>
+                        {% endfor %}
+                    </div>
+                {% endif %}
+            {% endwith %}
+        </section>
+
+        {% if report %}
+            <section class="grid">
+                <article class="card stat">
+                    <span class="label">File</span>
+                    <strong>{{ report.file_name }}</strong>
+                </article>
+                <article class="card stat">
+                    <span class="label">Total packets</span>
+                    <strong>{{ report.packet_count }}</strong>
+                </article>
+                <article class="card stat">
+                    <span class="label">UDP packets</span>
+                    <strong>{{ report.udp_packet_count }}</strong>
+                </article>
+                <article class="card stat">
+                    <span class="label">UDP checksum bad</span>
+                    <strong>{{ report.checksum.bad }} ({{ report.checksum.bad_percent }}%)</strong>
+                </article>
+            </section>
+
+            <section class="card">
+                <h2>Kết luận ngắn</h2>
+                <p class="conclusion">{{ report.short_conclusion_vi }}</p>
+                <p class="conclusion">{{ report.short_conclusion_en }}</p>
+                <div class="report-actions">
+                    <a class="report-link" href="{{ report.txt_report_url }}">Tải TXT song ngữ</a>
+                    <a class="report-link" href="{{ report.pdf_vi_url }}">Tải PDF tiếng Việt</a>
+                    <a class="report-link" href="{{ report.pdf_en_url }}">Download English PDF</a>
+                </div>
+            </section>
+
+            <section class="chart-grid" data-chart-payload='{{ report.charts | tojson }}'>
+                <article class="card chart-card">
+                    <h2>UDP checksum mix</h2>
+                    <div class="chart chart-donut" data-chart="donut-checksum"></div>
+                </article>
+                <article class="card chart-card">
+                    <h2>Top flows by frames</h2>
+                    <div class="chart chart-bars" data-chart="bars-top-flows"></div>
+                </article>
+                <article class="card chart-card">
+                    <h2>RTP clean loss %</h2>
+                    <div class="chart chart-bars" data-chart="bars-rtp-loss"></div>
+                </article>
+                <article class="card chart-card">
+                    <h2>Suspicious RTP jumps</h2>
+                    <div class="chart chart-bars" data-chart="bars-rtp-jumps"></div>
+                </article>
+                <article class="card chart-card chart-card-wide">
+                    <h2>SSRC variants by flow</h2>
+                    <div class="chart chart-bars" data-chart="bars-ssrc-variants"></div>
+                </article>
+            </section>
+
+            <section class="card">
+                <h2>Các hiện tượng thấy trong file</h2>
+                {% for finding in report.findings %}
+                    <div class="finding finding-{{ finding['severity'] }}">
+                        <h3>{{ loop.index }}. {{ finding['title'] }}</h3>
+                        <ul>
+                            {% for item in finding['items'] %}
+                                <li>{{ item }}</li>
+                            {% endfor %}
+                        </ul>
+                    </div>
+                {% endfor %}
+            </section>
+
+            <section class="card">
+                <h2>Main flows</h2>
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Flow</th>
+                                <th>Frames</th>
+                                <th>MB</th>
+                                <th>Checksum bad</th>
+                                <th>RTP analyzed</th>
+                                <th>Clean loss</th>
+                                <th>Suspicious jumps</th>
+                                <th>Max delta</th>
+                                <th>SSRCs</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for flow in report.main_flows %}
+                                <tr>
+                                    <td>{{ flow.src_ip }}:{{ flow.src_port }} -> {{ flow.dst_ip }}:{{ flow.dst_port }}</td>
+                                    <td>{{ flow.frames }}</td>
+                                    <td>{{ flow.bytes_mb }}</td>
+                                    <td>{{ flow.udp_checksum_bad }} ({{ flow.udp_checksum_bad_percent }}%)</td>
+                                    <td>{{ flow.rtp_packets_analyzed }}</td>
+                                    <td>{{ flow.rtp_estimated_lost }} / {{ flow.rtp_loss_percent }}%</td>
+                                    <td>{{ flow.rtp_suspicious_seq_jumps }}</td>
+                                    <td>{{ flow.rtp_max_delta_ms }} ms</td>
+                                    <td>
+                                        {% if flow.rtp_dominant_ssrc %}
+                                            <div>Dominant: {{ flow.rtp_dominant_ssrc }}</div>
+                                        {% endif %}
+                                        {% if flow.rtp_ssrcs %}
+                                            {% for ssrc in flow.rtp_ssrcs[:4] %}
+                                                <div>{{ ssrc.value }} ({{ ssrc.count }})</div>
+                                            {% endfor %}
+                                            <div>Excluded bad checksum: {{ flow.rtp_excluded_bad_checksum }}</div>
+                                            <div>Excluded non-dominant: {{ flow.rtp_excluded_non_dominant_ssrc }}</div>
+                                        {% else %}
+                                            -
+                                        {% endif %}
+                                    </td>
+                                </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+        {% endif %}
+    </main>
+</body>
+</html>
