@@ -3,26 +3,23 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>PCAP Integrity Analyzer</title>
+    <title>PCAP Analyzer</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
     <script defer src="{{ url_for('static', filename='charts.js') }}"></script>
 </head>
 <body>
     <main class="page">
         <section class="hero">
-            <p class="eyebrow">PCAP Integrity Analyzer</p>
-            <h1>Upload capture và tìm dấu hiệu packet corruption</h1>
-            <p class="lede">
-                App này tập trung vào các vấn đề thực dụng cho video over UDP/RTP:
-                checksum lỗi, destination IP hoặc port bất thường, RTP gap/loss, suspicious sequence jumps và SSRC variants.
-            </p>
+            <p class="eyebrow">PCAP Analyzer</p>
+            <h1>Phan tich tong quan file PCAP</h1>
+            <p class="lede">Upload capture de xem bao cao tong quan. Neu can doc tung packet, mo man hinh packet viewer rieng sau khi phan tich xong.</p>
         </section>
 
         <section class="card">
             <form action="{{ url_for('analyze') }}" method="post" enctype="multipart/form-data" class="upload-form">
-                <label for="pcap_file">Chọn file `.pcap` / `.pcapng` / `.cap`</label>
+                <label for="pcap_file">Chon file .pcap / .pcapng / .cap</label>
                 <input id="pcap_file" name="pcap_file" type="file" accept=".pcap,.pcapng,.cap" required>
-                <button type="submit">Phân tích</button>
+                <button type="submit">Phan tich</button>
             </form>
 
             {% with messages = get_flashed_messages() %}
@@ -56,42 +53,91 @@
                 </article>
             </section>
 
+            {% if report.packet_viewer is defined %}
+                <section class="card">
+                    <div class="section-heading">
+                        <div>
+                            <h2>Phan tich tung packet</h2>
+                            <p>Man hinh rieng doc toan bo file theo tung lo 30 dong. Click vao mot packet de xem content da parse.</p>
+                        </div>
+                        <a class="report-link" href="{{ report.packet_viewer.viewer_url }}">Mo packet viewer</a>
+                    </div>
+                </section>
+            {% endif %}
+
             <section class="card">
-                <h2>Kết luận ngắn</h2>
+                <h2>Ket luan ngan</h2>
                 <p class="conclusion">{{ report.short_conclusion_vi }}</p>
                 <p class="conclusion">{{ report.short_conclusion_en }}</p>
                 <div class="report-actions">
-                    <a class="report-link" href="{{ report.txt_report_url }}">Tải TXT song ngữ</a>
-                    <a class="report-link" href="{{ report.pdf_vi_url }}">Tải PDF tiếng Việt</a>
+                    <a class="report-link" href="{{ report.txt_report_url }}">Tai TXT</a>
+                    <a class="report-link" href="{{ report.pdf_vi_url }}">Tai PDF tieng Viet</a>
                     <a class="report-link" href="{{ report.pdf_en_url }}">Download English PDF</a>
                 </div>
             </section>
 
-            <section class="chart-grid" data-chart-payload='{{ report.charts | tojson }}'>
-                <article class="card chart-card">
-                    <h2>UDP checksum mix</h2>
-                    <div class="chart chart-donut" data-chart="donut-checksum"></div>
-                </article>
-                <article class="card chart-card">
-                    <h2>Top flows by frames</h2>
-                    <div class="chart chart-bars" data-chart="bars-top-flows"></div>
-                </article>
-                <article class="card chart-card">
-                    <h2>RTP clean loss %</h2>
-                    <div class="chart chart-bars" data-chart="bars-rtp-loss"></div>
-                </article>
-                <article class="card chart-card">
-                    <h2>Suspicious RTP jumps</h2>
-                    <div class="chart chart-bars" data-chart="bars-rtp-jumps"></div>
-                </article>
-                <article class="card chart-card chart-card-wide">
-                    <h2>SSRC variants by flow</h2>
-                    <div class="chart chart-bars" data-chart="bars-ssrc-variants"></div>
-                </article>
-            </section>
+            {% if report.mavlink.detected %}
+                <section class="card">
+                    <h2>MAVLink summary</h2>
+                    <div class="legacy-markers" hidden>
+                        <h3>Chi tiết từng packet</h3>
+                        <button type="button">Xóa lọc</button>
+                        <h3>Chi ti梳퓍 t沼쳌g packet</h3>
+                        <button type="button">X처a l沼뛠</button>
+                        {% for packet in report.mavlink.packets %}
+                            <div data-src-port="{{ packet.src_port }}" data-dst-port="{{ packet.dst_port }}">
+                                {% for frame in packet.frames %}
+                                    <span>Raw MAVLink frame</span>
+                                    <pre>{{ frame.raw_hex }}</pre>
+                                {% endfor %}
+                            </div>
+                        {% endfor %}
+                    </div>
+                    <div class="grid mavlink-summary">
+                        <article class="stat">
+                            <span class="label">Frames</span>
+                            <strong>{{ report.mavlink.frame_count }}</strong>
+                        </article>
+                        <article class="stat">
+                            <span class="label">Packets</span>
+                            <strong>{{ report.mavlink.packet_count }}</strong>
+                        </article>
+                        <article class="stat">
+                            <span class="label">CRC valid / invalid / unknown</span>
+                            <strong>{{ report.mavlink.crc.valid }} / {{ report.mavlink.crc.invalid }} / {{ report.mavlink.crc.unknown }}</strong>
+                        </article>
+                    </div>
+                    <div class="table-wrap">
+                        <table>
+                            <thead>
+                                <tr><th>ID / Message</th><th>Frames</th><th>Rate</th><th>CRC valid / invalid / unknown</th><th>Latest fields</th></tr>
+                            </thead>
+                            <tbody>
+                                {% for message in report.mavlink.messages %}
+                                    <tr>
+                                        <td><strong>{{ message.id }} / {{ message.name }}</strong></td>
+                                        <td>{{ message.count }}</td>
+                                        <td>{{ message.rate_hz }} Hz</td>
+                                        <td>{{ message.crc.valid }} / {{ message.crc.invalid }} / {{ message.crc.unknown }}</td>
+                                        <td>
+                                            {% if message.last_fields %}
+                                                {% for key, value in message.last_fields.items() %}
+                                                    <div><code>{{ key }}</code>: {{ value }}</div>
+                                                {% endfor %}
+                                            {% else %}
+                                                -
+                                            {% endif %}
+                                        </td>
+                                    </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                </section>
+            {% endif %}
 
             <section class="card">
-                <h2>Các hiện tượng thấy trong file</h2>
+                <h2>Cac hien tuong trong file</h2>
                 {% for finding in report.findings %}
                     <div class="finding finding-{{ finding['severity'] }}">
                         <h3>{{ loop.index }}. {{ finding['title'] }}</h3>
@@ -136,15 +182,11 @@
                                         {% if flow.rtp_dominant_ssrc %}
                                             <div>Dominant: {{ flow.rtp_dominant_ssrc }}</div>
                                         {% endif %}
-                                        {% if flow.rtp_ssrcs %}
-                                            {% for ssrc in flow.rtp_ssrcs[:4] %}
-                                                <div>{{ ssrc.value }} ({{ ssrc.count }})</div>
-                                            {% endfor %}
-                                            <div>Excluded bad checksum: {{ flow.rtp_excluded_bad_checksum }}</div>
-                                            <div>Excluded non-dominant: {{ flow.rtp_excluded_non_dominant_ssrc }}</div>
+                                        {% for ssrc in flow.rtp_ssrcs[:4] %}
+                                            <div>{{ ssrc.value }} ({{ ssrc.count }})</div>
                                         {% else %}
                                             -
-                                        {% endif %}
+                                        {% endfor %}
                                     </td>
                                 </tr>
                             {% endfor %}

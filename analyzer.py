@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+import math
 from pathlib import Path
+import struct
 from typing import Any
 
 from reportlab.lib import colors
@@ -12,11 +14,34 @@ from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
-from scapy.all import IP, UDP, rdpcap
+from scapy.all import ICMP, IP, Raw, TCP, UDP, PcapReader, rdpcap
 
 
 MAX_REASONABLE_RTP_GAP = 128
 PDF_FONT_NAME = "PcapReportFont"
+
+
+MAVLINK_MESSAGE_DEFINITIONS: dict[int, tuple[str, int | None]] = {
+    0: ("HEARTBEAT", 50),
+    1: ("SYS_STATUS", 124),
+    24: ("GPS_RAW_INT", 24),
+    30: ("ATTITUDE", 39),
+    33: ("GLOBAL_POSITION_INT", 104),
+    66: ("REQUEST_DATA_STREAM", 148),
+    76: ("COMMAND_LONG", 152),
+    77: ("COMMAND_ACK", 143),
+    242: ("HOME_POSITION", 104),
+    250: ("DEBUG_VECT", 49),
+    260: ("CAMERA_SETTINGS", 146),
+    265: ("MOUNT_ORIENTATION", 26),
+    285: ("GIMBAL_DEVICE_ATTITUDE_STATUS", 137),
+}
+
+MAVLINK_PORTS = {14550, 14551}
+MAX_MAVLINK_PACKETS_FOR_DISPLAY = 5000
+MAV_TYPE_NAMES = {6: "GCS", 26: "GIMBAL", 30: "CAMERA"}
+MAV_AUTOPILOT_NAMES = {0: "GENERIC", 8: "INVALID"}
+MAV_COMPONENT_ROLES = {1: "AUTOPILOT", 100: "CAMERA", 154: "GIMBAL", 190: "GCS / MISSIONPLANNER"}
 
 
 @dataclass
@@ -61,6 +86,32 @@ class FlowStats:
         self.last_seen = ts
 
 
+@dataclass
+class MavlinkMessageStats:
+    message_id: int
+    name: str
+    count: int = 0
+    first_seen: float | None = None
+    last_seen: float | None = None
+    systems: Counter = field(default_factory=Counter)
+    components: Counter = field(default_factory=Counter)
+    directions: Counter = field(default_factory=Counter)
+    crc: Counter = field(default_factory=Counter)
+    last_fields: dict[str, Any] = field(default_factory=dict)
+
+    def register(self, frame: dict[str, Any], timestamp: float, direction: str) -> None:
+        self.count += 1
+        if self.first_seen is None:
+            self.first_seen = timestamp
+        self.last_seen = timestamp
+        self.systems[frame["system_id"]] += 1
+        self.components[frame["component_id"]] += 1
+        self.directions[direction] += 1
+        self.crc[frame["crc_status"]] += 1
+        if frame["fields"]:
+            self.last_fields = frame["fields"]
+
+
 FINDING_TEXT = {
     "UDP main flows": {"vi": "Các luồng UDP chính", "en": "Main UDP flows"},
     "UDP checksum status": {"vi": "Tình trạng UDP checksum", "en": "UDP checksum status"},
@@ -81,10 +132,20 @@ def analyze_pcap(path: str | Path, original_name: str | None = None) -> dict[str
     suspicious_dest_ips: Counter = Counter()
     suspicious_dst_ports: Counter = Counter()
     checksum_counters: Counter = Counter()
+    mavlink_messages: dict[int, MavlinkMessageStats] = {}
+    mavlink_versions: Counter = Counter()
+    mavlink_crc: Counter = Counter()
+    mavlink_components: Counter = Counter()
+    mavlink_directions: Counter = Counter()
+    mavlink_packet_details: list[dict[str, Any]] = []
+    mavlink_packet_count = 0
+    mavlink_frames = 0
     total_packets = len(packets)
     udp_packets = 0
 
-    for pkt in packets:
+    capture_start = float(packets[0].time) if packets else 0.0
+
+    for packet_number, pkt in enumerate(packets, start=1):
         if IP not in pkt or UDP not in pkt:
             continue
 
@@ -124,6 +185,36 @@ def analyze_pcap(path: str | Path, original_name: str | None = None) -> dict[str
                 )
             )
 
+        if int(udp.sport) in MAVLINK_PORTS or int(udp.dport) in MAVLINK_PORTS:
+            direction = f"{ip.src}:{int(udp.sport)} -> {ip.dst}:{int(udp.dport)}"
+            parsed_frames = parse_mavlink_frames(bytes(udp.payload))
+            if parsed_frames:
+                mavlink_packet_count += 1
+            if parsed_frames and len(mavlink_packet_details) < MAX_MAVLINK_PACKETS_FOR_DISPLAY:
+                mavlink_packet_details.append({
+                    "packet_number": packet_number,
+                    "timestamp": round(ts, 6),
+                    "time_offset_ms": round((ts - capture_start) * 1000.0, 3),
+                    "src_ip": ip.src,
+                    "src_port": int(udp.sport),
+                    "dst_ip": ip.dst,
+                    "dst_port": int(udp.dport),
+                    "udp_payload_length": len(bytes(udp.payload)),
+                    "udp_checksum": checksum_state,
+                    "frames": parsed_frames,
+                })
+            for frame in parsed_frames:
+                mavlink_frames += 1
+                mavlink_versions[frame["version"]] += 1
+                mavlink_crc[frame["crc_status"]] += 1
+                mavlink_components[(frame["system_id"], frame["component_id"])] += 1
+                mavlink_directions[direction] += 1
+                stats = mavlink_messages.get(frame["message_id"])
+                if stats is None:
+                    stats = MavlinkMessageStats(frame["message_id"], frame["name"])
+                    mavlink_messages[frame["message_id"]] = stats
+                stats.register(frame, ts, direction)
+
     dominant_dests = infer_dominant_destinations(src_ip_to_dsts)
     dominant_ports = infer_dominant_ports(src_endpoint_to_dst_ports)
 
@@ -141,6 +232,16 @@ def analyze_pcap(path: str | Path, original_name: str | None = None) -> dict[str
     flows = sorted(flow_map.values(), key=lambda item: (item.frames, item.bytes_total), reverse=True)
     main_flows = [flow_to_dict(flow) for flow in flows[:10]]
     findings = build_findings(flows, dominant_dests, dominant_ports, suspicious_dest_ips, suspicious_dst_ports, checksum_counters)
+    mavlink_report = build_mavlink_report(
+        mavlink_frames,
+        mavlink_messages,
+        mavlink_versions,
+        mavlink_crc,
+        mavlink_components,
+        mavlink_directions,
+        mavlink_packet_details,
+        mavlink_packet_count,
+    )
 
     report = {
         "file_name": original_name or Path(path).name,
@@ -156,11 +257,283 @@ def analyze_pcap(path: str | Path, original_name: str | None = None) -> dict[str
         "expected_destinations": dominant_dests,
         "expected_ports": {f"{src_ip}:{src_port}": dst_port for (src_ip, src_port), dst_port in dominant_ports.items()},
         "findings": findings,
+        "mavlink": mavlink_report,
         "short_conclusion_vi": build_conclusion_vi(findings, checksum_counters, udp_packets),
         "short_conclusion_en": build_conclusion_en(findings, checksum_counters, udp_packets),
     }
     report["charts"] = build_chart_data(report)
     return report
+
+
+def parse_mavlink_frames(payload: bytes) -> list[dict[str, Any]]:
+    """Extract MAVLink 1 and 2 frames from one UDP datagram.
+
+    A datagram may contain several frames or leading noise. Truncated frames are
+    ignored; the scanner resumes at the next possible magic byte.
+    """
+    frames: list[dict[str, Any]] = []
+    offset = 0
+    while offset < len(payload):
+        magic = payload[offset]
+        if magic == 0xFE:  # MAVLink 1
+            if offset + 8 > len(payload):
+                break
+            payload_length = payload[offset + 1]
+            frame_length = payload_length + 8
+            if offset + frame_length > len(payload):
+                offset += 1
+                continue
+            message_id = payload[offset + 5]
+            message_payload = payload[offset + 6 : offset + 6 + payload_length]
+            checksum_offset = offset + 6 + payload_length
+            checksum = int.from_bytes(payload[checksum_offset : checksum_offset + 2], "little")
+            crc_status = mavlink_crc_status(
+                payload[offset + 1 : offset + 6 + payload_length], message_id, checksum
+            )
+            name, _ = MAVLINK_MESSAGE_DEFINITIONS.get(message_id, (f"MSG_{message_id}", None))
+            frames.append(
+                {
+                    "version": 1,
+                    "sequence": payload[offset + 2],
+                    "system_id": payload[offset + 3],
+                    "component_id": payload[offset + 4],
+                    "message_id": message_id,
+                    "name": name,
+                    "crc_status": crc_status,
+                    "payload_length": payload_length,
+                    "payload_hex": message_payload.hex(" "),
+                    "raw_hex": payload[offset : offset + frame_length].hex(" "),
+                    "fields": decode_mavlink_payload_or_preview(message_id, message_payload),
+                }
+            )
+            offset += frame_length
+            continue
+
+        if magic == 0xFD:  # MAVLink 2
+            if offset + 12 > len(payload):
+                break
+            payload_length = payload[offset + 1]
+            incompat_flags = payload[offset + 2]
+            signature_length = 13 if incompat_flags & 0x01 else 0
+            frame_length = payload_length + 12 + signature_length
+            if offset + frame_length > len(payload):
+                offset += 1
+                continue
+            message_id = int.from_bytes(payload[offset + 7 : offset + 10], "little")
+            message_payload = payload[offset + 10 : offset + 10 + payload_length]
+            checksum_offset = offset + 10 + payload_length
+            checksum = int.from_bytes(payload[checksum_offset : checksum_offset + 2], "little")
+            crc_status = mavlink_crc_status(
+                payload[offset + 1 : offset + 10 + payload_length], message_id, checksum
+            )
+            name, _ = MAVLINK_MESSAGE_DEFINITIONS.get(message_id, (f"MSG_{message_id}", None))
+            frames.append(
+                {
+                    "version": 2,
+                    "sequence": payload[offset + 4],
+                    "system_id": payload[offset + 5],
+                    "component_id": payload[offset + 6],
+                    "message_id": message_id,
+                    "name": name,
+                    "crc_status": crc_status,
+                    "payload_length": payload_length,
+                    "signed": bool(signature_length),
+                    "payload_hex": message_payload.hex(" "),
+                    "raw_hex": payload[offset : offset + frame_length].hex(" "),
+                    "fields": decode_mavlink_payload_or_preview(message_id, message_payload),
+                }
+            )
+            offset += frame_length
+            continue
+        offset += 1
+    return frames
+
+
+def mavlink_crc_status(data: bytes, message_id: int, received_crc: int) -> str:
+    definition = MAVLINK_MESSAGE_DEFINITIONS.get(message_id)
+    if definition is None or definition[1] is None:
+        return "unknown"
+    crc = 0xFFFF
+    for value in data:
+        crc = mavlink_crc_accumulate(value, crc)
+    crc = mavlink_crc_accumulate(definition[1], crc)
+    return "valid" if crc == received_crc else "invalid"
+
+
+def mavlink_crc_accumulate(value: int, crc: int) -> int:
+    tmp = value ^ (crc & 0xFF)
+    tmp ^= (tmp << 4) & 0xFF
+    return (
+        ((crc >> 8) ^ (tmp << 8) ^ (tmp << 3) ^ (tmp >> 4)) & 0xFFFF
+    )
+
+
+def decode_mavlink_payload(message_id: int, payload: bytes) -> dict[str, Any]:
+    try:
+        if message_id == 0 and len(payload) >= 9:
+            custom_mode, vehicle_type, autopilot, base_mode, status, version = struct.unpack_from("<IBBBBB", payload)
+            return {
+                "custom_mode": custom_mode,
+                "type": MAV_TYPE_NAMES.get(vehicle_type, vehicle_type),
+                "autopilot": MAV_AUTOPILOT_NAMES.get(autopilot, autopilot),
+                "base_mode": base_mode,
+                "system_status": status,
+                "mavlink_version": version,
+            }
+        if message_id == 1 and len(payload) >= 31:
+            values = struct.unpack_from("<IIIHHhHHHHHHb", payload)
+            return {
+                "sensors_present": f"0x{values[0]:08X}",
+                "sensors_enabled": f"0x{values[1]:08X}",
+                "sensors_health": f"0x{values[2]:08X}",
+                "load_percent": round(values[3] / 10, 1),
+                "battery_voltage_v": round(values[4] / 1000, 3),
+                "battery_current_a": None if values[5] == -1 else round(values[5] / 100, 2),
+                "battery_remaining_percent": values[12],
+            }
+        if message_id == 24 and len(payload) >= 30:
+            values = struct.unpack_from("<QiiiHHHHBB", payload)
+            return {
+                "time_usec": values[0], "latitude_deg": scaled(values[1], 1e7),
+                "longitude_deg": scaled(values[2], 1e7), "altitude_m": scaled(values[3], 1000),
+                "eph": nullable_scaled(values[4], 100), "epv": nullable_scaled(values[5], 100),
+                "velocity_m_s": nullable_scaled(values[6], 100), "course_deg": nullable_scaled(values[7], 100),
+                "fix_type": values[8], "satellites_visible": values[9],
+            }
+        if message_id == 30 and len(payload) >= 28:
+            values = struct.unpack_from("<Iffffff", payload)
+            return {
+                "time_boot_ms": values[0], "roll_deg": radians_to_degrees(values[1]),
+                "pitch_deg": radians_to_degrees(values[2]), "yaw_deg": radians_to_degrees(values[3]),
+                "roll_speed_rad_s": rounded(values[4]), "pitch_speed_rad_s": rounded(values[5]),
+                "yaw_speed_rad_s": rounded(values[6]),
+            }
+        if message_id == 33 and len(payload) >= 28:
+            values = struct.unpack_from("<IiiiihhhH", payload)
+            return {
+                "time_boot_ms": values[0], "latitude_deg": scaled(values[1], 1e7),
+                "longitude_deg": scaled(values[2], 1e7), "altitude_msl_m": scaled(values[3], 1000),
+                "relative_altitude_m": scaled(values[4], 1000), "velocity_north_m_s": scaled(values[5], 100),
+                "velocity_east_m_s": scaled(values[6], 100), "velocity_down_m_s": scaled(values[7], 100),
+                "heading_deg": nullable_scaled(values[8], 100),
+            }
+        if message_id == 66 and len(payload) >= 6:
+            rate, target_system, target_component, stream_id, start_stop = struct.unpack_from("<HBBBB", payload)
+            return {"target_system": target_system, "target_component": target_component, "stream_id": stream_id, "rate_hz": rate, "enabled": bool(start_stop)}
+        if message_id == 76 and len(payload) >= 33:
+            values = struct.unpack_from("<7fHBBB", payload)
+            return {"command": values[7], "target_system": values[8], "target_component": values[9], "confirmation": values[10], **{f"param{i + 1}": rounded(values[i]) for i in range(7)}}
+        if message_id == 77 and len(payload) >= 3:
+            command, result = struct.unpack_from("<HB", payload)
+            return {"command": command, "result": result}
+        if message_id == 242 and len(payload) >= 52:
+            values = struct.unpack_from("<iiifff4f3f", payload)
+            return {"latitude_deg": scaled(values[0], 1e7), "longitude_deg": scaled(values[1], 1e7), "altitude_m": scaled(values[2], 1000), "x_m": rounded(values[3]), "y_m": rounded(values[4]), "z_m": rounded(values[5])}
+        if message_id == 250 and len(payload) >= 30:
+            time_usec, x, y, z, name = struct.unpack_from("<Qfff10s", payload)
+            return {"name": decode_text(name), "time_usec": time_usec, "x": rounded(x), "y": rounded(y), "z": rounded(z)}
+        if message_id == 260 and len(payload) >= 5:
+            time_boot_ms, mode_id = struct.unpack_from("<IB", payload)
+            fields = {"time_boot_ms": time_boot_ms, "mode_id": mode_id}
+            if len(payload) >= 13:
+                zoom, focus = struct.unpack_from("<ff", payload, 5)
+                fields.update({"zoom_level": rounded(zoom), "focus_level": rounded(focus)})
+            if len(payload) >= 14:
+                fields["camera_device_id"] = payload[13]
+            return fields
+        if message_id == 265 and len(payload) >= 16:
+            time_boot_ms, roll, pitch, yaw = struct.unpack_from("<Ifff", payload)
+            fields = {"time_boot_ms": time_boot_ms, "roll_deg": rounded(roll), "pitch_deg": rounded(pitch), "yaw_deg": rounded(yaw)}
+            if len(payload) >= 20:
+                fields["yaw_absolute_deg"] = rounded(struct.unpack_from("<f", payload, 16)[0])
+            return fields
+        if message_id == 285 and len(payload) >= 40:
+            values = struct.unpack_from("<I4f3fIHBB", payload)
+            fields = {"time_boot_ms": values[0], "quaternion": [rounded(v) for v in values[1:5]], "angular_velocity_x": rounded(values[5]), "angular_velocity_y": rounded(values[6]), "angular_velocity_z": rounded(values[7]), "failure_flags": values[8], "flags": values[9], "target_system": values[10], "target_component": values[11]}
+            if len(payload) >= 48:
+                delta_yaw, delta_velocity = struct.unpack_from("<ff", payload, 40)
+                fields.update({"delta_yaw_rad": rounded(delta_yaw), "delta_yaw_velocity_rad_s": rounded(delta_velocity)})
+            if len(payload) >= 49:
+                fields["gimbal_device_id"] = payload[48]
+            return fields
+    except (struct.error, ValueError):
+        return {}
+    return {}
+
+
+def decode_mavlink_payload_or_preview(message_id: int, payload: bytes) -> dict[str, Any]:
+    fields = decode_mavlink_payload(message_id, payload)
+    if fields:
+        return fields
+    return {
+        "payload_length": len(payload),
+        "payload_hex": payload[:64].hex(" ") + (" ..." if len(payload) > 64 else ""),
+    }
+
+
+def build_mavlink_report(
+    frame_count: int,
+    messages: dict[int, MavlinkMessageStats],
+    versions: Counter,
+    crc: Counter,
+    components: Counter,
+    directions: Counter,
+    packet_details: list[dict[str, Any]],
+    packet_count: int,
+) -> dict[str, Any]:
+    message_rows = []
+    for item in sorted(messages.values(), key=lambda value: value.count, reverse=True):
+        duration = (item.last_seen or 0) - (item.first_seen or 0)
+        rate = item.count / duration if duration > 0 else 0.0
+        message_rows.append({
+            "id": item.message_id,
+            "name": item.name,
+            "count": item.count,
+            "rate_hz": round(rate, 2),
+            "systems": counter_labels(item.systems),
+            "components": counter_labels(item.components),
+            "directions": [{"label": key, "count": count} for key, count in item.directions.most_common()],
+            "crc": {"valid": item.crc["valid"], "invalid": item.crc["invalid"], "unknown": item.crc["unknown"]},
+            "last_fields": item.last_fields,
+        })
+    return {
+        "detected": frame_count > 0,
+        "frame_count": frame_count,
+        "packet_count": packet_count,
+        "versions": {str(key): value for key, value in sorted(versions.items())},
+        "crc": {"valid": crc["valid"], "invalid": crc["invalid"], "unknown": crc["unknown"]},
+        "components": [{"system_id": key[0], "component_id": key[1], "role": MAV_COMPONENT_ROLES.get(key[1], "OTHER"), "count": count} for key, count in components.most_common()],
+        "directions": [{"label": key, "count": count} for key, count in directions.most_common()],
+        "messages": message_rows,
+        "packets": packet_details,
+        "available_ports": sorted({port for packet in packet_details for port in (packet["src_port"], packet["dst_port"])}),
+        "packets_truncated": packet_count > len(packet_details),
+        "packet_display_limit": MAX_MAVLINK_PACKETS_FOR_DISPLAY,
+    }
+
+
+def counter_labels(values: Counter) -> list[dict[str, int]]:
+    return [{"value": key, "count": count} for key, count in values.most_common()]
+
+
+def rounded(value: float, digits: int = 6) -> float | None:
+    return round(value, digits) if math.isfinite(value) else None
+
+
+def scaled(value: int, divisor: float) -> float:
+    return round(value / divisor, 7)
+
+
+def nullable_scaled(value: int, divisor: float) -> float | None:
+    return None if value in (0xFFFF, 0xFFFFFFFF) else round(value / divisor, 3)
+
+
+def radians_to_degrees(value: float) -> float | None:
+    return rounded(math.degrees(value))
+
+
+def decode_text(value: bytes) -> str:
+    return value.split(b"\0", 1)[0].decode("ascii", errors="replace")
 
 
 def finalize_rtp_metrics(flow: FlowStats) -> None:
@@ -435,6 +808,9 @@ def build_text_report(report: dict[str, Any]) -> str:
     lines.extend(render_text_table("Main flows", flow_table_headers(), build_flow_rows(report)))
     lines.append("")
 
+    lines.extend(build_mavlink_text_section(report["mavlink"]))
+    lines.append("")
+
     lines.append("ENGLISH")
     lines.append("-" * 100)
     lines.append("Short conclusion:")
@@ -450,6 +826,26 @@ def build_text_report(report: dict[str, Any]) -> str:
     lines.append("- RTP loss is calculated only on the dominant SSRC and after excluding bad-checksum packets.")
     lines.append(f"- Sequence jumps larger than {MAX_REASONABLE_RTP_GAP} are marked as suspicious jumps, not counted as network loss.")
     return "\n".join(lines)
+
+
+def build_mavlink_text_section(mavlink: dict[str, Any]) -> list[str]:
+    lines = ["MAVLINK (UDP 14550/14551)", "-" * 100]
+    if not mavlink["detected"]:
+        lines.append("No MAVLink frame detected on UDP 14550/14551.")
+        return lines
+    lines.append(
+        f"Frames: {mavlink['frame_count']} | Versions: {mavlink['versions']} | "
+        f"CRC valid/invalid/unknown: {mavlink['crc']['valid']}/{mavlink['crc']['invalid']}/{mavlink['crc']['unknown']}"
+    )
+    rows = []
+    for message in mavlink["messages"]:
+        systems = ", ".join(str(item["value"]) for item in message["systems"])
+        components = ", ".join(str(item["value"]) for item in message["components"])
+        fields = "; ".join(f"{key}={value}" for key, value in message["last_fields"].items()) or "not decoded"
+        crc = message["crc"]
+        rows.append([f"{message['id']} / {message['name']}", str(message["count"]), f"{crc['valid']}/{crc['invalid']}/{crc['unknown']}", f"{message['rate_hz']} Hz", systems, components, fields])
+    lines.extend(render_text_table("Messages", ["Message", "Frames", "CRC V/I/?", "Rate", "Sys", "Comp", "Latest decoded fields"], rows))
+    return lines
 
 
 def render_text_table(title: str, headers: list[str], rows: list[list[str]]) -> list[str]:
@@ -584,6 +980,30 @@ def build_pdf_story(report: dict[str, Any], styles: dict[str, ParagraphStyle], l
         Paragraph(section_flows, styles["section"]),
         build_pdf_table([flow_table_headers(), *build_flow_rows(report)], styles, [48 * mm, 14 * mm, 12 * mm, 24 * mm, 20 * mm, 20 * mm, 18 * mm, 20 * mm, 26 * mm]),
     ]
+    story.extend(build_mavlink_pdf_story(report["mavlink"], styles))
+    return story
+
+
+def build_mavlink_pdf_story(mavlink: dict[str, Any], styles: dict[str, ParagraphStyle]) -> list:
+    story = [Spacer(1, 10), Paragraph("MAVLink (UDP 14550/14551)", styles["section"])]
+    if not mavlink["detected"]:
+        story.append(Paragraph("No MAVLink frame detected.", styles["body"]))
+        return story
+    story.append(Paragraph(
+        escape_html(
+            f"Frames: {mavlink['frame_count']} | Versions: {mavlink['versions']} | "
+            f"CRC valid/invalid/unknown: {mavlink['crc']['valid']}/{mavlink['crc']['invalid']}/{mavlink['crc']['unknown']}"
+        ),
+        styles["body"],
+    ))
+    rows = [["ID / Message", "Frames", "CRC V/I/?", "Rate", "Sys / Comp", "Latest decoded fields"]]
+    for message in mavlink["messages"]:
+        systems = ", ".join(str(item["value"]) for item in message["systems"])
+        components = ", ".join(str(item["value"]) for item in message["components"])
+        fields = "; ".join(f"{key}={value}" for key, value in message["last_fields"].items()) or "not decoded"
+        crc = message["crc"]
+        rows.append([f"{message['id']} / {message['name']}", str(message["count"]), f"{crc['valid']}/{crc['invalid']}/{crc['unknown']}", f"{message['rate_hz']} Hz", f"{systems} / {components}", fields])
+    story.append(build_pdf_table(rows, styles, [34 * mm, 12 * mm, 18 * mm, 16 * mm, 24 * mm, 68 * mm]))
     return story
 
 
@@ -640,3 +1060,183 @@ def build_pdf_styles(font_name: str) -> dict[str, ParagraphStyle]:
 
 def escape_html(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+def build_packet_page(path: str | Path, offset: int = 0, limit: int = 30) -> dict[str, Any]:
+    """Return one lazily-read page of packets for the interactive viewer."""
+    if limit < 1 or limit > 30:
+        raise ValueError("limit must be between 1 and 30")
+    if offset < 0:
+        raise ValueError("offset must be zero or greater")
+
+    packets: list[dict[str, Any]] = []
+    has_more = False
+    capture_start: float | None = None
+    stop_at = offset + limit
+
+    with PcapReader(str(path)) as reader:
+        for index, packet in enumerate(reader):
+            if capture_start is None:
+                capture_start = float(packet.time)
+            if index < offset:
+                continue
+            if index >= stop_at:
+                has_more = True
+                break
+            packets.append(packet_to_viewer_row(packet, index + 1, capture_start))
+
+    return {
+        "offset": offset,
+        "limit": limit,
+        "next_offset": offset + len(packets),
+        "has_more": has_more,
+        "packets": packets,
+    }
+
+
+def packet_to_viewer_row(packet: Any, number: int, capture_start: float | None) -> dict[str, Any]:
+    timestamp = float(packet.time)
+    endpoint = packet_endpoint(packet)
+    protocols = [layer.__name__ for layer in packet.layers()]
+    summary = packet.summary()
+    detail = {
+        "number": number,
+        "timestamp": round(timestamp, 6),
+        "time_offset_ms": round((timestamp - capture_start) * 1000.0, 3) if capture_start is not None else 0.0,
+        "summary": summary,
+        "length_bytes": len(bytes(packet)),
+        "protocols": protocols,
+        "endpoint": endpoint,
+        "layers": packet_layers_for_viewer(packet),
+        "raw_hex": bytes(packet).hex(" "),
+    }
+
+    add_udp_content(packet, detail)
+    add_tcp_content(packet, detail)
+    add_icmp_content(packet, detail)
+
+    return {
+        "number": number,
+        "timestamp": detail["timestamp"],
+        "time_offset_ms": detail["time_offset_ms"],
+        "protocol": " / ".join(protocols) if protocols else "Unknown",
+        "source": endpoint.get("source", "-"),
+        "destination": endpoint.get("destination", "-"),
+        "length_bytes": detail["length_bytes"],
+        "summary": summary,
+        "detail": detail,
+    }
+
+
+def packet_endpoint(packet: Any) -> dict[str, str]:
+    if IP in packet:
+        ip = packet[IP]
+        if UDP in packet:
+            udp = packet[UDP]
+            return {
+                "source": f"{ip.src}:{int(udp.sport)}",
+                "destination": f"{ip.dst}:{int(udp.dport)}",
+                "network": f"{ip.src} -> {ip.dst}",
+                "transport": "UDP",
+            }
+        if TCP in packet:
+            tcp = packet[TCP]
+            return {
+                "source": f"{ip.src}:{int(tcp.sport)}",
+                "destination": f"{ip.dst}:{int(tcp.dport)}",
+                "network": f"{ip.src} -> {ip.dst}",
+                "transport": "TCP",
+            }
+        return {"source": ip.src, "destination": ip.dst, "network": f"{ip.src} -> {ip.dst}", "transport": str(ip.proto)}
+    return {"source": "-", "destination": "-", "network": "-", "transport": "-"}
+
+
+def packet_layers_for_viewer(packet: Any) -> list[dict[str, Any]]:
+    rows = []
+    for layer in packet.layers():
+        instance = packet[layer]
+        rows.append(
+            {
+                "name": getattr(instance, "name", layer.__name__),
+                "fields": {key: jsonify_value(value) for key, value in instance.fields.items()},
+            }
+        )
+    return rows
+
+
+def add_udp_content(packet: Any, detail: dict[str, Any]) -> None:
+    if IP not in packet or UDP not in packet:
+        return
+    ip = packet[IP]
+    udp = packet[UDP]
+    payload = bytes(udp.payload)
+    detail["udp"] = {
+        "src_port": int(udp.sport),
+        "dst_port": int(udp.dport),
+        "length": int(udp.len or 0),
+        "checksum": classify_udp_checksum(ip, udp),
+        "payload_length": len(payload),
+        "payload_ascii": ascii_preview(payload),
+        "payload_hex": payload.hex(" "),
+    }
+    rtp = try_parse_rtp(udp)
+    if rtp is not None:
+        detail["rtp"] = {
+            "version": payload[0] >> 6,
+            "payload_type": payload[1] & 0x7F,
+            "marker": bool(payload[1] & 0x80),
+            "sequence": rtp["sequence"],
+            "timestamp": int.from_bytes(payload[4:8], "big"),
+            "ssrc": f"0x{rtp['ssrc']:08X}",
+        }
+    mavlink_frames = parse_mavlink_frames(payload)
+    if mavlink_frames:
+        detail["mavlink"] = mavlink_frames
+
+
+def add_tcp_content(packet: Any, detail: dict[str, Any]) -> None:
+    if TCP not in packet:
+        return
+    tcp = packet[TCP]
+    payload = bytes(tcp.payload)
+    detail["tcp"] = {
+        "src_port": int(tcp.sport),
+        "dst_port": int(tcp.dport),
+        "seq": int(tcp.seq),
+        "ack": int(tcp.ack),
+        "flags": str(tcp.flags),
+        "payload_length": len(payload),
+        "payload_ascii": ascii_preview(payload),
+        "payload_hex": payload.hex(" "),
+    }
+
+
+def add_icmp_content(packet: Any, detail: dict[str, Any]) -> None:
+    if ICMP not in packet:
+        return
+    icmp = packet[ICMP]
+    detail["icmp"] = {
+        "type": int(icmp.type),
+        "code": int(icmp.code),
+        "checksum": f"0x{int(icmp.chksum or 0):04X}",
+    }
+
+
+def ascii_preview(payload: bytes, limit: int = 256) -> str:
+    preview = payload[:limit]
+    text = "".join(chr(value) if 32 <= value <= 126 else "." for value in preview)
+    return text + (" ..." if len(payload) > limit else "")
+
+
+def jsonify_value(value: Any) -> Any:
+    if isinstance(value, bytes):
+        return value.hex(" ")
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    if isinstance(value, list):
+        return [jsonify_value(item) for item in value]
+    if isinstance(value, tuple):
+        return [jsonify_value(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): jsonify_value(item) for key, item in value.items()}
+    return str(value)

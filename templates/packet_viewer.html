@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Packet Viewer - {{ file_name }}</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+    <script defer src="{{ url_for('static', filename='charts.js') }}"></script>
+</head>
+<body>
+    <main class="page">
+        <section class="hero viewer-hero">
+            <p class="eyebrow">Packet viewer</p>
+            <h1>Chi tiết từng packet</h1>
+            <p class="lede">{{ file_name }} - moi lan tai 30 dong, click vao mot dong de xem noi dung packet da parse.</p>
+            <a class="report-link secondary-link" href="{{ url_for('index') }}">Ve trang phan tich tong quan</a>
+        </section>
+
+        <section
+            class="card packet-viewer"
+            data-packet-viewer
+            data-packets-url="{{ packet_viewer.packets_url }}"
+            data-page-size="{{ packet_viewer.page_size }}"
+        >
+            <div class="packet-layout">
+                <div class="packet-list-column">
+                    <div class="table-wrap packet-table-wrap">
+                        <table class="packet-table">
+                            <thead>
+                                <tr>
+                                    <th>#</th>
+                                    <th>Time offset</th>
+                                    <th>Protocol</th>
+                                    <th>Source</th>
+                                    <th>Destination</th>
+                                    <th>Bytes</th>
+                                    <th>Summary</th>
+                                </tr>
+                            </thead>
+                            <tbody data-packet-rows></tbody>
+                        </table>
+                        <div class="viewer-state" data-viewer-state>Dang tai packet...</div>
+                    </div>
+                    <div class="load-more-row">
+                        <button type="button" data-load-more>Load more</button>
+                    </div>
+                </div>
+
+                <aside class="packet-content">
+                    <div class="detail-empty" data-detail-empty>Chon mot dong packet de xem noi dung da parse.</div>
+                    <div class="detail-panel" data-detail-panel hidden>
+                        <h3 data-detail-title></h3>
+                        <div class="detail-grid" data-detail-meta></div>
+                        <h4>Parsed content</h4>
+                        <pre data-detail-json></pre>
+                    </div>
+                </aside>
+            </div>
+        </section>
+    </main>
+</body>
+</html>

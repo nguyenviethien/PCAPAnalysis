@@ -1,113 +1,92 @@
 (function () {
-    const palette = {
-        checksum: ["#2f6b57", "#b54d2e", "#c39b55"],
-        flows: "#274351",
-        loss: "#8f1d22",
-        jumps: "#8c5b00",
-        ssrc: "#5f4b8b",
-    };
+    function initPacketViewer() {
+        const viewer = document.querySelector("[data-packet-viewer]");
+        if (!viewer) return;
 
-    function initCharts() {
-        const chartSection = document.querySelector("[data-chart-payload]");
-        if (!chartSection) return;
+        const packetsUrl = viewer.dataset.packetsUrl;
+        const pageSize = Number(viewer.dataset.pageSize || 30);
+        const rows = viewer.querySelector("[data-packet-rows]");
+        const loadMoreButton = viewer.querySelector("[data-load-more]");
+        const state = viewer.querySelector("[data-viewer-state]");
+        const detailEmpty = viewer.querySelector("[data-detail-empty]");
+        const detailPanel = viewer.querySelector("[data-detail-panel]");
+        const detailTitle = viewer.querySelector("[data-detail-title]");
+        const detailMeta = viewer.querySelector("[data-detail-meta]");
+        const detailJson = viewer.querySelector("[data-detail-json]");
 
-        const payload = JSON.parse(chartSection.dataset.chartPayload);
-        renderDonut(
-            chartSection.querySelector('[data-chart="donut-checksum"]'),
-            payload.checksum,
-            palette.checksum,
-            "UDP"
-        );
-        renderBars(
-            chartSection.querySelector('[data-chart="bars-top-flows"]'),
-            payload.top_flows,
-            palette.flows,
-            "frames"
-        );
-        renderBars(
-            chartSection.querySelector('[data-chart="bars-rtp-loss"]'),
-            payload.rtp_loss,
-            palette.loss,
-            "%"
-        );
-        renderBars(
-            chartSection.querySelector('[data-chart="bars-rtp-jumps"]'),
-            payload.rtp_jumps,
-            palette.jumps,
-            "jumps"
-        );
-        renderBars(
-            chartSection.querySelector('[data-chart="bars-ssrc-variants"]'),
-            payload.ssrc_variants,
-            palette.ssrc,
-            "variants"
-        );
-    }
+        let nextOffset = 0;
+        let isLoading = false;
+        const details = new Map();
 
-    function renderDonut(container, series, colors, centerLabel) {
-        if (!container) return;
-        const total = series.values.reduce((sum, value) => sum + value, 0);
-        if (!total) {
-            container.innerHTML = '<p class="chart-note">No checksum data available.</p>';
-            return;
+        async function loadNextPage() {
+            if (isLoading) return;
+            isLoading = true;
+            loadMoreButton.disabled = true;
+            state.textContent = "Dang tai packet...";
+
+            try {
+                const url = new URL(packetsUrl, window.location.origin);
+                url.searchParams.set("offset", String(nextOffset));
+                url.searchParams.set("limit", String(pageSize));
+                const response = await fetch(url);
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+                const payload = await response.json();
+                appendRows(payload.packets);
+                nextOffset = payload.next_offset;
+                loadMoreButton.disabled = !payload.has_more;
+                loadMoreButton.textContent = payload.has_more ? "Load more" : "Da tai het packet";
+                state.textContent = payload.packets.length
+                    ? `Da tai ${nextOffset} packet${payload.has_more ? "" : " (het file)"}`
+                    : "Khong co packet nao de hien thi.";
+            } catch (error) {
+                state.textContent = `Khong tai duoc packet: ${error.message}`;
+                loadMoreButton.disabled = false;
+            } finally {
+                isLoading = false;
+            }
         }
 
-        let start = 0;
-        const segments = series.values.map((value, index) => {
-            const angle = (value / total) * 360;
-            const end = start + angle;
-            const segment = `${colors[index]} ${start.toFixed(2)}deg ${end.toFixed(2)}deg`;
-            start = end;
-            return segment;
-        }).join(", ");
-
-        const legend = series.labels.map((label, index) => {
-            const value = series.values[index];
-            const pct = ((value / total) * 100).toFixed(2);
-            return `
-                <div class="legend-row">
-                    <span class="legend-swatch" style="background:${colors[index]}"></span>
-                    <span>${escapeHtml(label)}: ${value} (${pct}%)</span>
-                </div>
-            `;
-        }).join("");
-
-        container.innerHTML = `
-            <div class="donut-wrap">
-                <div class="donut-ring" style="background: conic-gradient(${segments})">
-                    <div class="donut-center">${centerLabel}<br>${total}</div>
-                </div>
-                <div class="legend">${legend}</div>
-            </div>
-        `;
-    }
-
-    function renderBars(container, series, color, unit) {
-        if (!container) return;
-        const max = Math.max(...series.values, 0);
-        if (!max) {
-            container.innerHTML = '<p class="chart-note">No chartable values in this view.</p>';
-            return;
+        function appendRows(packets) {
+            const fragment = document.createDocumentFragment();
+            packets.forEach((packet) => {
+                details.set(packet.number, packet.detail);
+                const row = document.createElement("tr");
+                row.dataset.packetNumber = String(packet.number);
+                row.innerHTML = `
+                    <td>${packet.number}</td>
+                    <td>+${escapeHtml(packet.time_offset_ms)} ms</td>
+                    <td>${escapeHtml(packet.protocol)}</td>
+                    <td>${escapeHtml(packet.source)}</td>
+                    <td>${escapeHtml(packet.destination)}</td>
+                    <td>${escapeHtml(packet.length_bytes)}</td>
+                    <td>${escapeHtml(packet.summary)}</td>
+                `;
+                row.addEventListener("click", () => selectPacket(row, packet.number));
+                fragment.appendChild(row);
+            });
+            rows.appendChild(fragment);
         }
 
-        const rows = series.labels.map((label, index) => {
-            const value = series.values[index];
-            const width = max > 0 ? Math.max((value / max) * 100, 1) : 0;
-            const suffix = unit === "%" ? `${value.toFixed(2)}%` : `${value} ${unit}`;
-            return `
-                <div class="bar-row">
-                    <div class="bar-meta">
-                        <span>${escapeHtml(label)}</span>
-                        <strong>${suffix}</strong>
-                    </div>
-                    <div class="bar-track">
-                        <div class="bar-fill" style="width:${width}%; background:${color};"></div>
-                    </div>
-                </div>
-            `;
-        }).join("");
+        function selectPacket(row, packetNumber) {
+            rows.querySelectorAll(".is-selected").forEach((item) => item.classList.remove("is-selected"));
+            row.classList.add("is-selected");
 
-        container.innerHTML = `<div class="bar-chart">${rows}</div>`;
+            const detail = details.get(packetNumber);
+            detailEmpty.hidden = true;
+            detailPanel.hidden = false;
+            detailTitle.textContent = `Packet #${packetNumber}`;
+            detailMeta.innerHTML = `
+                <div><span>Timestamp</span>${escapeHtml(detail.timestamp)}</div>
+                <div><span>Offset</span>+${escapeHtml(detail.time_offset_ms)} ms</div>
+                <div><span>Length</span>${escapeHtml(detail.length_bytes)} bytes</div>
+                <div><span>Transport</span>${escapeHtml(detail.endpoint.transport || "-")}</div>
+            `;
+            detailJson.textContent = JSON.stringify(detail, null, 2);
+        }
+
+        loadMoreButton.addEventListener("click", loadNextPage);
+        loadNextPage();
     }
 
     function escapeHtml(value) {
@@ -119,8 +98,8 @@
     }
 
     if (document.readyState === "loading") {
-        document.addEventListener("DOMContentLoaded", initCharts);
+        document.addEventListener("DOMContentLoaded", initPacketViewer);
     } else {
-        initCharts();
+        initPacketViewer();
     }
 })();
